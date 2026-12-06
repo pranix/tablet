@@ -1,4 +1,4 @@
-import tablet { parse_csv, render_table }
+import tablet { parse_csv, parse_tsv, parse_json_rows, json_rows_error, cell_str, load_rows, detect_format, render_table, render_markdown, render_rows, col_index, select_cols, sort_rows, truncate_cell, apply_max_width }
 import crush_test { suite_new, suite_test, suite_covers, suite_run, assert_eq, assert_true }
 
 // Test-local helpers.
@@ -38,10 +38,33 @@ fn crlf_doc() {
     return "a,b" + cr + nl + "1,2" + cr + nl
 }
 
+fn simple_tsv_doc() {
+    let nl = str.chr(10)
+    let tab = str.chr(9)
+    return "name" + tab + "age" + tab + "city" + nl + "alice" + tab + "30" + tab + "berlin" + nl + "bob" + tab + "5" + tab + "oslo" + nl
+}
+
+fn simple_json_doc() {
+    return "[{\"name\":\"alice\",\"age\":30,\"city\":\"berlin\"},{\"name\":\"bob\",\"age\":5,\"city\":\"oslo\"}]"
+}
+
 fn main() {
     let s = suite_new("tablet.crush", "tests/test_tablet.crush")
     suite_covers(s, "parse_csv")
+    suite_covers(s, "parse_tsv")
+    suite_covers(s, "parse_json_rows")
+    suite_covers(s, "json_rows_error")
+    suite_covers(s, "cell_str")
+    suite_covers(s, "load_rows")
+    suite_covers(s, "detect_format")
     suite_covers(s, "render_table")
+    suite_covers(s, "render_markdown")
+    suite_covers(s, "render_rows")
+    suite_covers(s, "col_index")
+    suite_covers(s, "select_cols")
+    suite_covers(s, "sort_rows")
+    suite_covers(s, "truncate_cell")
+    suite_covers(s, "apply_max_width")
 
     suite_test(s, "parse: simple doc", || {
         let rows = parse_csv(simple_doc())
@@ -81,6 +104,89 @@ fn main() {
         assert_list_eq(rows2[1], ["", "2"], "leading empty cell kept")
     })
 
+    suite_test(s, "parse: TSV doc", || {
+        let rows = parse_tsv(simple_tsv_doc())
+        assert_eq(len(rows), 3, "three rows")
+        assert_list_eq(rows[0], ["name", "age", "city"], "header cells")
+        assert_list_eq(rows[1], ["alice", "30", "berlin"], "first data row")
+        assert_list_eq(rows[2], ["bob", "5", "oslo"], "second data row")
+    })
+
+    suite_test(s, "parse: TSV CRLF line endings", || {
+        let nl = str.chr(10)
+        let cr = str.chr(13)
+        let tab = str.chr(9)
+        let rows = parse_tsv("a" + tab + "b" + cr + nl + "1" + tab + "2" + cr + nl)
+        assert_eq(len(rows), 2, "two rows")
+        assert_list_eq(rows[0], ["a", "b"], "header has no CR")
+        assert_list_eq(rows[1], ["1", "2"], "data row has no CR")
+    })
+
+    suite_test(s, "parse: TSV with commas inside fields", || {
+        let nl = str.chr(10)
+        let tab = str.chr(9)
+        let rows = parse_tsv("a" + tab + "b" + nl + "x,y" + tab + "2" + nl)
+        assert_list_eq(rows[1], ["x,y", "2"], "comma is literal in TSV")
+    })
+
+    suite_test(s, "parse: JSON rows, key order kept", || {
+        let rows = parse_json_rows("[{\"b\":1,\"a\":2,\"c\":3},{\"b\":4,\"a\":5,\"c\":6}]")
+        assert_rows_eq(rows, [["b", "a", "c"], ["1", "2", "3"], ["4", "5", "6"]], "first object key order is the column order")
+    })
+
+    suite_test(s, "parse: JSON rows, missing key renders empty", || {
+        let rows = parse_json_rows("[{\"b\":1,\"a\":\"x\"},{\"a\":\"y\"}]")
+        assert_rows_eq(rows, [["b", "a"], ["1", "x"], ["", "y"]], "missing key is an empty cell")
+    })
+
+    suite_test(s, "parse: JSON rows, extra keys in later rows ignored", || {
+        let rows = parse_json_rows("[{\"a\":1},{\"a\":2,\"b\":3}]")
+        assert_rows_eq(rows, [["a"], ["1"], ["2"]], "only the first object's keys are columns")
+    })
+
+    suite_test(s, "parse: JSON rows, value rendering", || {
+        let rows = parse_json_rows("[{\"s\":\"hi\",\"n\":30,\"f\":1.5,\"t\":true,\"z\":null,\"o\":{\"x\":1},\"l\":[1,2]}]")
+        assert_list_eq(rows[0], ["s", "n", "f", "t", "z", "o", "l"], "header")
+        assert_list_eq(rows[1], ["hi", "30", "1.5", "true", "", "{\"x\":1}", "[1,2]"], "null is empty, nested values are compact JSON")
+    })
+
+    suite_test(s, "parse: JSON rows, empty array and non-array", || {
+        assert_rows_eq(parse_json_rows("[]"), [], "empty array has no rows")
+        assert_rows_eq(parse_json_rows("{}"), [], "non-array is no rows (caller errors first)")
+        assert_rows_eq(parse_json_rows("[1,2]"), [], "non-object row is no rows (caller errors first)")
+    })
+
+    suite_test(s, "json_rows_error: empty, non-array, non-object", || {
+        assert_eq(json_rows_error(""), "empty input", "empty text")
+        assert_eq(json_rows_error("{}"), "not a JSON array: expected '['", "object is not an array")
+        assert_eq(json_rows_error("[1,2]"), "JSON rows must be objects", "array of numbers")
+        assert_eq(json_rows_error("[{\"a\":1}]"), "", "valid rows have no error")
+        assert_eq(json_rows_error("  [{\"a\":1}]"), "", "leading whitespace is fine")
+    })
+
+    suite_test(s, "cell_str: scalars and null", || {
+        assert_eq(cell_str("hi"), "hi", "string as-is")
+        assert_eq(cell_str(30), "30", "int")
+        assert_eq(cell_str(1.5), "1.5", "float")
+        assert_eq(cell_str(true), "true", "bool")
+        assert_eq(cell_str(null), "", "null is empty")
+    })
+
+    suite_test(s, "load_rows: dispatches on format", || {
+        assert_rows_eq(load_rows(simple_doc(), "csv"), parse_csv(simple_doc()), "csv")
+        assert_rows_eq(load_rows(simple_tsv_doc(), "tsv"), parse_tsv(simple_tsv_doc()), "tsv")
+        assert_rows_eq(load_rows(simple_json_doc(), "json"), parse_json_rows(simple_json_doc()), "json")
+        assert_rows_eq(load_rows(simple_doc(), "yaml"), parse_csv(simple_doc()), "unknown format falls back to csv")
+    })
+
+    suite_test(s, "detect_format: by extension", || {
+        assert_eq(detect_format("data.tsv"), "tsv", "tsv")
+        assert_eq(detect_format("rows.json"), "json", "json")
+        assert_eq(detect_format("data.csv"), "csv", "csv")
+        assert_eq(detect_format("data"), "csv", "no extension defaults to csv")
+        assert_eq(detect_format("data.txt"), "csv", "unknown extension defaults to csv")
+    })
+
     suite_test(s, "render: simple table, exact lines", || {
         let lines = render_table(parse_csv(simple_doc()))
         assert_list_eq(lines, ["name  | age | city  ", "------|-----|-------", "alice | 30  | berlin", "bob   | 5   | oslo  "], "simple table")
@@ -104,12 +210,71 @@ fn main() {
 
     suite_test(s, "render: empty rows render nothing", || {
         assert_list_eq(render_table([]), [], "no rows, no lines")
+        assert_list_eq(render_markdown([]), [], "markdown: no rows, no lines")
     })
 
     suite_test(s, "render: multi-byte cells measured in characters", || {
         let nl = str.chr(10)
         let lines = render_table(parse_csv("x" + nl + "é" + nl))
         assert_list_eq(lines, ["x", "-", "é"], "one-char cell is width 1, not 2")
+    })
+
+    suite_test(s, "render: markdown table, exact lines", || {
+        let lines = render_markdown(parse_csv(simple_doc()))
+        assert_list_eq(lines, ["| name  | age | city   |", "| ------|-----|------- |", "| alice | 30  | berlin |", "| bob   | 5   | oslo   |"], "markdown table")
+    })
+
+    suite_test(s, "render: markdown separator is at least three dashes", || {
+        let lines = render_markdown(parse_csv("a,b" + str.chr(10)))
+        assert_list_eq(lines, ["| a | b |", "| ----|---- |"], "width-1 columns still get --- (joiner dashes merge visually)")
+    })
+
+    suite_test(s, "render: render_rows dispatches on markdown", || {
+        let rows = parse_csv(simple_doc())
+        assert_list_eq(render_rows(rows, false), render_table(rows), "terminal shape")
+        assert_list_eq(render_rows(rows, true), render_markdown(rows), "markdown shape")
+    })
+
+    suite_test(s, "cols: index, select, reorder", || {
+        assert_eq(col_index(["name", "age", "city"], "age"), 1, "found")
+        assert_eq(col_index(["name", "age", "city"], "nope"), -1, "missing")
+        let rows = select_cols(parse_csv(simple_doc()), ["city", "name"])
+        assert_rows_eq(rows, [["city", "name"], ["berlin", "alice"], ["oslo", "bob"]], "reordered subset")
+        let dup = select_cols(parse_csv(simple_doc()), ["age", "age"])
+        assert_rows_eq(dup, [["age", "age"], ["30", "30"], ["5", "5"]], "duplicate column repeats")
+    })
+
+    suite_test(s, "sort: lexicographic and stable", || {
+        let rows = [["k", "v"], ["b", "2"], ["a", "1"], ["c", "2"], ["d", "1"]]
+        let sorted = sort_rows(rows, 1)
+        assert_rows_eq(sorted, [["k", "v"], ["a", "1"], ["d", "1"], ["b", "2"], ["c", "2"]], "equal keys keep input order")
+        assert_rows_eq(sort_rows(rows, 0), [["k", "v"], ["a", "1"], ["b", "2"], ["c", "2"], ["d", "1"]], "sort by first column")
+        assert_rows_eq(sort_rows([["h"]], 0), [["h"]], "header only is unchanged")
+        assert_rows_eq(sort_rows([], 0), [], "empty is unchanged")
+    })
+
+    suite_test(s, "sort: numbers sort as strings", || {
+        let rows = [["n"], ["100"], ["30"], ["5"]]
+        assert_rows_eq(sort_rows(rows, 0), [["n"], ["100"], ["30"], ["5"]], "lexicographic, not numeric")
+    })
+
+    suite_test(s, "truncate: marker and hard cut", || {
+        assert_eq(truncate_cell("berlin", 4), "b...", "n=4 keeps 1 char + ...")
+        assert_eq(truncate_cell("berlin", 6), "berlin", "fits exactly, unchanged")
+        assert_eq(truncate_cell("berlin", 10), "berlin", "shorter, unchanged")
+        assert_eq(truncate_cell("berlin", 2), "be", "n=2 hard cut, no marker")
+        assert_eq(truncate_cell("berlin", 1), "b", "n=1 hard cut")
+        assert_eq(truncate_cell("berlin", 3), "...", "n=3 is all marker")
+    })
+
+    suite_test(s, "truncate: multi-byte cells truncate by character", || {
+        assert_eq(truncate_cell("ééééé", 4), "é...", "one char + marker")
+        assert_eq(truncate_cell("éé", 2), "éé", "fits, unchanged")
+    })
+
+    suite_test(s, "truncate: apply_max_width over rows", || {
+        let rows = apply_max_width(parse_csv(simple_doc()), 4)
+        assert_rows_eq(rows, [["name", "age", "city"], ["a...", "30", "b..."], ["bob", "5", "oslo"]], "4-char cells fit, longer ones get ...")
     })
 
     suite_run(s, "tablet", "")

@@ -1,32 +1,66 @@
-// tablet.crush — print a CSV file as an aligned table.
+// tablet.crush — print tabular data as an aligned table.
 //
 // Usage:
-//   tablet <file.csv>
+//   tablet [options] [file]
 //   tablet --help   this message
 //
-// Format: the first row is the header, then a separator row, then the
-// data rows. Each column is sized to the widest cell in that column
-// (header included, counted in characters) and padded with spaces;
-// columns are joined with ` | `. The separator row repeats `-` to each
-// column's width, joined with `-|-`. Every column is padded, including
-// the last, so output lines may end with spaces.
+// Input: CSV, TSV, or JSON rows (an array of objects, like `gh --json`
+// output). The format is detected from the file extension (.csv, .tsv,
+// .json) and can be overridden with `--format`. With no file argument,
+// or `-` as the file, input is read from stdin (io.read_line, ambient —
+// no extra capability). A file with an unknown extension defaults to
+// CSV; stdin defaults to CSV unless --format is given.
+//   TSV: same parser as CSV with a tab delimiter.
+//   JSON rows: each object is a row, keys are the columns, column order
+//   is the first object's key order (json.parse preserves it, and
+//   collections.keys returns it). A row missing a key renders that cell
+//   empty; extra keys in later rows are ignored. Cell values: strings
+//   as-is, numbers/bools via conv.to_str, null as empty, nested objects
+//   and arrays as compact JSON (json.stringify).
+//
+// Output: an aligned terminal table by default, or a markdown table
+// with --markdown. Terminal format: the first row is the header, then a
+// separator row, then the data rows. Each column is sized to the widest
+// cell in that column (header included, counted in characters) and
+// padded with spaces; columns are joined with ` | `. The separator row
+// repeats `-` to each column's width, joined with `-|-`. Every column
+// is padded, including the last, so output lines may end with spaces.
+// Markdown format: `| ` + cells + ` |` per row, separator `| --- |`
+// (at least three dashes per column, more when the column is wider).
 // Example (name,age,city / alice,30,berlin / bob,5,oslo):
 //   name  | age | city
 //   ------|-----|------
 //   alice | 30  | berlin
 //   bob   | 5   | oslo
 //
-// Input: CSV, simple split on commas. v1 has NO quoted-field support —
-// a comma inside a field breaks the row. Ragged rows render missing
-// cells as empty; extra cells beyond the header are kept (widening the
-// table). Empty file and missing file print `tablet: error: ...` and
-// exit 1 — loud failure, never silent.
+// Flags:
+//   --format tsv|csv|json   override format detection
+//   --markdown             markdown table instead of terminal table
+//   --cols a,b,c           select and reorder columns by name
+//   --sort <col>           sort data rows by a column (lexicographic,
+//                          stable — equal keys keep their input order)
+//   --max-width <n>        truncate cells wider than n chars: first
+//                          n-3 chars + "..." (n >= 3), hard cut when
+//                          n is 1 or 2
+//
+// Limits: no quoted fields — input is a simple split on commas/tabs.
+// A comma inside a field breaks the row. JSON input that is not an
+// array of objects is a clean error; INVALID JSON is fatal in 0.13.0
+// (json.parse has no catchable error — the VM exits 1), so a malformed
+// JSON file fails loud but without the `tablet: error:` prefix.
 //
 // Capabilities needed (see `crush-run caps`):
 //   --fs: fs.exists, fs.read
-//   io.print is ambient. No network, no other grants.
+//   io.print, io.read_line, json.parse, json.stringify,
+//   collections.keys/entries, conv.*, text.sort are ambient.
+//   No network, no other grants.
 // Note: errors print to stdout (0.13.0 has no stderr print); the
 // non-zero exit is what marks a failure.
+// Why not the table/csv registry libs: csv-crush is an RFC 4180 parser
+// with quoted fields, which would break this tool's pinned no-quoted-
+// fields contract; table-crush renders its own ASCII/box/Markdown
+// shapes, not the pinned v1 terminal format. The hand-rolled parser
+// and renderer on `text` keep the exact formats the tests pin.
 
 import text { split, pad_right, repeat, join }
 
@@ -36,6 +70,42 @@ fn char_len(s) {
     let n = 0
     while str.char_at(s, n) != "" {
         n = n + 1
+    }
+    return n
+}
+
+// First k characters of a string (character-indexed, so multi-byte
+// cells truncate cleanly).
+fn first_chars(s, k) {
+    let out = ""
+    let i = 0
+    while i < k {
+        let ch = str.char_at(s, i)
+        if ch == "" {
+            break
+        }
+        out = out + ch
+        i = i + 1
+    }
+    return out
+}
+
+// Parse an all-digit string to an int; -1 when it is not all digits
+// (or empty). Used for --max-width so a bad value is a clean error
+// instead of a fatal conv.parse_int arity/type failure.
+fn parse_uint(s) {
+    if s == "" {
+        return -1
+    }
+    let n = 0
+    let i = 0
+    while i < char_len(s) {
+        let code = str.ord(str.char_at(s, i))
+        if code < 48 || code > 57 {
+            return -1
+        }
+        n = n * 10 + (code - 48)
+        i = i + 1
     }
     return n
 }
@@ -54,10 +124,10 @@ fn trim_to_last_nonempty(lines) {
     return 0
 }
 
-// Split CSV text into rows (each row an array of cells). Simple split on
-// commas — no quoted-field support. A trailing carriage return is
-// stripped from each line so CRLF files work.
-pub fn parse_csv(text) {
+// Split delimited text into rows (each row an array of cells). Simple
+// split on the delimiter — no quoted-field support. A trailing
+// carriage return is stripped from each line so CRLF files work.
+pub fn parse_delim(text, delim) {
     let lines = split(text, str.chr(10))
     let n = trim_to_last_nonempty(lines)
     let rows = []
@@ -67,10 +137,157 @@ pub fn parse_csv(text) {
         if str.ends_with(line, str.chr(13)) {
             line = str.substring(line, 0, str.len(line) - 1)
         }
-        rows.push(split(line, ","))
+        rows.push(split(line, delim))
         i = i + 1
     }
     return rows
+}
+
+pub fn parse_csv(text) {
+    return parse_delim(text, ",")
+}
+
+pub fn parse_tsv(text) {
+    return parse_delim(text, str.chr(9))
+}
+
+// First non-whitespace character of the text ("" when the text is
+// empty or all whitespace).
+fn first_non_ws(text) {
+    let i = 0
+    while true {
+        let ch = str.char_at(text, i)
+        if ch == "" {
+            return ""
+        }
+        if ch != " " && ch != str.chr(9) && ch != str.chr(10) && ch != str.chr(13) {
+            return ch
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+// "" when the text is usable JSON rows input; else the error message
+// for the CLI. Note: this calls json.parse, so deeply invalid JSON is
+// still fatal (see the header comment) — this only catches the
+// not-an-array and not-an-object cases cleanly.
+pub fn json_rows_error(text) {
+    let first = first_non_ws(text)
+    if first == "" {
+        return "empty input"
+    }
+    if first != "[" {
+        return "not a JSON array: expected '['"
+    }
+    let doc = json.parse(text)
+    let i = 0
+    while i < len(doc) {
+        if conv.type_of(doc[i]) != "map" {
+            return "JSON rows must be objects"
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+// Render one JSON value as a table cell.
+pub fn cell_str(value) {
+    let t = conv.type_of(value)
+    if t == "string" {
+        return value
+    }
+    if t == "null" {
+        return ""
+    }
+    if t == "map" || t == "array" {
+        return json.stringify(value)
+    }
+    return conv.to_str(value)
+}
+
+// Look up a key in a [key, value] pairs list (collections.entries
+// shape). Returns null when absent — which renders as "" via
+// cell_str, the same as a present null. (Indexing a missing map key
+// directly is fatal in 0.13.0, so the lookup goes through entries.)
+fn lookup_value(pairs, key) {
+    let i = 0
+    while i < len(pairs) {
+        if pairs[i][0] == key {
+            return pairs[i][1]
+        }
+        i = i + 1
+    }
+    return null
+}
+
+// Parse JSON rows text into rows: header = first object's keys (in
+// key order), then one row per object. Assumes json_rows_error(text)
+// is "" — invalid JSON is fatal, a non-array or a non-object row is
+// the caller's check. An empty array parses to no rows.
+pub fn parse_json_rows(text) {
+    let doc = json.parse(text)
+    if conv.type_of(doc) != "array" {
+        return []
+    }
+    if len(doc) == 0 {
+        return []
+    }
+    if conv.type_of(doc[0]) != "map" {
+        return []
+    }
+    let cols = collections.keys(doc[0])
+    let rows = []
+    rows.push(cols)
+    let i = 0
+    while i < len(doc) {
+        let pairs = collections.entries(doc[i])
+        let row = []
+        let c = 0
+        while c < len(cols) {
+            row.push(cell_str(lookup_value(pairs, cols[c])))
+            c = c + 1
+        }
+        rows.push(row)
+        i = i + 1
+    }
+    return rows
+}
+
+// Dispatch input text to the right parser by format name.
+pub fn load_rows(text, format) {
+    if format == "tsv" {
+        return parse_tsv(text)
+    }
+    if format == "json" {
+        return parse_json_rows(text)
+    }
+    return parse_csv(text)
+}
+
+// Detect the input format from a file name: .tsv, .json, anything
+// else CSV.
+pub fn detect_format(file) {
+    if str.ends_with(file, ".tsv") {
+        return "tsv"
+    }
+    if str.ends_with(file, ".json") {
+        return "json"
+    }
+    return "csv"
+}
+
+// Read all of stdin as text (lines joined with newlines).
+fn read_stdin_text() {
+    let lines = []
+    while true {
+        let line = io.read_line()
+        if line == null {
+            break
+        }
+        lines.push(line)
+    }
+    return join(lines, str.chr(10))
 }
 
 // Column widths (character counts) over all rows.
@@ -148,51 +365,331 @@ pub fn render_table(rows) {
     return lines
 }
 
+fn max_int(a, b) {
+    if a >= b {
+        return a
+    }
+    return b
+}
+
+// Render rows as markdown table lines: `| ` + cells + ` |`, separator
+// with at least three dashes per column. Cells are padded to the
+// column widths, as in the terminal table.
+pub fn render_markdown(rows) {
+    if len(rows) == 0 {
+        return []
+    }
+    let widths = col_widths(rows)
+    let w3 = []
+    let c = 0
+    while c < len(widths) {
+        w3.push(max_int(widths[c], 3))
+        c = c + 1
+    }
+    let lines = []
+    lines.push("| " + render_row(rows[0], widths) + " |")
+    lines.push("| " + render_separator(w3) + " |")
+    let r = 1
+    while r < len(rows) {
+        lines.push("| " + render_row(rows[r], widths) + " |")
+        r = r + 1
+    }
+    return lines
+}
+
+// Render rows as table lines in the requested shape.
+pub fn render_rows(rows, markdown) {
+    if markdown {
+        return render_markdown(rows)
+    }
+    return render_table(rows)
+}
+
+// Index of a column name in a header row (-1 when absent).
+pub fn col_index(header, name) {
+    let c = 0
+    while c < len(header) {
+        if header[c] == name {
+            return c
+        }
+        c = c + 1
+    }
+    return -1
+}
+
+// Keep only the named columns, in the requested order. Caller
+// validates the names exist first (col_index < 0 is an error there).
+pub fn select_cols(rows, cols) {
+    let idxs = []
+    let c = 0
+    while c < len(cols) {
+        idxs.push(col_index(rows[0], cols[c]))
+        c = c + 1
+    }
+    let out = []
+    let r = 0
+    while r < len(rows) {
+        let row = []
+        let k = 0
+        while k < len(idxs) {
+            let cell = ""
+            if idxs[k] >= 0 && idxs[k] < len(rows[r]) {
+                cell = rows[r][idxs[k]]
+            }
+            row.push(cell)
+            k = k + 1
+        }
+        out.push(row)
+        r = r + 1
+    }
+    return out
+}
+
+// Cell at a column index ("" when the row is short).
+fn cell_at(row, idx) {
+    if idx < len(row) {
+        return row[idx]
+    }
+    return ""
+}
+
+// Array without the element at position p.
+fn remove_at(arr, p) {
+    let out = []
+    let i = 0
+    while i < len(arr) {
+        if i != p {
+            out.push(arr[i])
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// Sort data rows by the cell at column idx, lexicographic on the
+// cell strings, stable (equal keys keep input order). The header row
+// stays first. Selection sort: O(n^2), fine for a table CLI.
+pub fn sort_rows(rows, idx) {
+    if len(rows) <= 1 {
+        return rows
+    }
+    let out = []
+    out.push(rows[0])
+    let rest = []
+    let r = 1
+    while r < len(rows) {
+        rest.push(rows[r])
+        r = r + 1
+    }
+    while len(rest) > 0 {
+        let best = 0
+        let best_key = cell_at(rest[0], idx)
+        let i = 1
+        while i < len(rest) {
+            let k = cell_at(rest[i], idx)
+            if k < best_key {
+                best = i
+                best_key = k
+            }
+            i = i + 1
+        }
+        out.push(rest[best])
+        rest = remove_at(rest, best)
+    }
+    return out
+}
+
+// Truncate one cell to at most n chars: first n-3 chars + "..."
+// (n >= 3), hard cut when n is 1 or 2. Unchanged when it fits.
+pub fn truncate_cell(cell, n) {
+    if char_len(cell) <= n {
+        return cell
+    }
+    if n >= 3 {
+        return first_chars(cell, n - 3) + "..."
+    }
+    return first_chars(cell, n)
+}
+
+// Truncate every cell in every row to at most n chars.
+pub fn apply_max_width(rows, n) {
+    let out = []
+    let r = 0
+    while r < len(rows) {
+        let row = []
+        let c = 0
+        while c < len(rows[r]) {
+            row.push(truncate_cell(rows[r][c], n))
+            c = c + 1
+        }
+        out.push(row)
+        r = r + 1
+    }
+    return out
+}
+
 fn print_usage() {
-    io.print("usage: tablet <file.csv>")
-    io.print("  tablet data.csv   print the file as an aligned table")
-    io.print("  tablet --help     this message")
+    io.print("usage: tablet [options] [file]")
+    io.print("  tablet data.csv                 print the file as an aligned table")
+    io.print("  tablet data.tsv                 TSV is detected by extension")
+    io.print("  tablet rows.json                JSON array of objects, keys are columns")
+    io.print("  cat data.csv | tablet -         read from stdin ('-' or no file)")
+    io.print("  tablet --format tsv data        override the format (tsv, csv, json)")
+    io.print("  tablet --markdown data.csv      print a markdown table instead")
+    io.print("  tablet --cols name,city data.csv  select and reorder columns")
+    io.print("  tablet --sort age data.csv      sort data rows by a column (lexicographic)")
+    io.print("  tablet --max-width 12 data.csv  truncate cells wider than 12 chars")
+    io.print("  tablet --help                   this message")
     return 0
 }
 
 fn main() {
     let args = sys.args()
-    if len(args) == 0 {
-        io.print("tablet: error: missing <file.csv>")
-        print_usage()
-        sys.exit(1)
-    }
-    if args[0] == "--help" {
-        print_usage()
-        sys.exit(0)
-    }
-    if str.starts_with(args[0], "-") {
-        io.print("tablet: error: unknown option: " + args[0])
-        print_usage()
-        sys.exit(1)
-    }
-    if len(args) > 1 {
-        io.print("tablet: error: too many arguments")
-        print_usage()
-        sys.exit(1)
-    }
-    let file = args[0]
-    // Note: fs.exists returns 1/0 (int), not a bool — `== false`
-    // never matches it. Use `!` for the existence guard.
-    if !fs.exists(file) {
-        io.print("tablet: error: no such file: " + file)
-        sys.exit(1)
-    }
-    let rows = parse_csv(fs.read(file))
-    if len(rows) == 0 {
-        io.print("tablet: error: empty file: " + file)
-        sys.exit(1)
-    }
-    let lines = render_table(rows)
+    let format = ""
+    let markdown = false
+    let cols_arg = ""
+    let sort_col = ""
+    let max_width = 0
+    let file = ""
+    let have_file = false
+    let use_stdin = false
     let i = 0
-    while i < len(lines) {
-        io.print(lines[i])
+    while i < len(args) {
+        let a = args[i]
+        if a == "--help" {
+            print_usage()
+            sys.exit(0)
+        } else if a == "--markdown" {
+            markdown = true
+        } else if a == "--format" {
+            i = i + 1
+            if i >= len(args) {
+                io.print("tablet: error: --format needs a value (tsv, csv, json)")
+                print_usage()
+                sys.exit(1)
+            }
+            if args[i] != "tsv" && args[i] != "csv" && args[i] != "json" {
+                io.print("tablet: error: unknown format: " + args[i])
+                print_usage()
+                sys.exit(1)
+            }
+            format = args[i]
+        } else if a == "--cols" {
+            i = i + 1
+            if i >= len(args) {
+                io.print("tablet: error: --cols needs a value (a,b,c)")
+                print_usage()
+                sys.exit(1)
+            }
+            cols_arg = args[i]
+        } else if a == "--sort" {
+            i = i + 1
+            if i >= len(args) {
+                io.print("tablet: error: --sort needs a column name")
+                print_usage()
+                sys.exit(1)
+            }
+            sort_col = args[i]
+        } else if a == "--max-width" {
+            i = i + 1
+            if i >= len(args) {
+                io.print("tablet: error: --max-width needs a number")
+                print_usage()
+                sys.exit(1)
+            }
+            let n = parse_uint(args[i])
+            if n < 1 {
+                io.print("tablet: error: --max-width must be a number >= 1: " + args[i])
+                print_usage()
+                sys.exit(1)
+            }
+            max_width = n
+        } else if a == "-" {
+            if have_file {
+                io.print("tablet: error: too many arguments")
+                print_usage()
+                sys.exit(1)
+            }
+            use_stdin = true
+            have_file = true
+        } else if str.starts_with(a, "-") {
+            io.print("tablet: error: unknown option: " + a)
+            print_usage()
+            sys.exit(1)
+        } else {
+            if have_file {
+                io.print("tablet: error: too many arguments")
+                print_usage()
+                sys.exit(1)
+            }
+            file = a
+            have_file = true
+        }
         i = i + 1
+    }
+    let text = ""
+    if use_stdin || !have_file {
+        text = read_stdin_text()
+    } else {
+        // Note: fs.exists returns 1/0 (int), not a bool — `== false`
+        // never matches it. Use `!` for the existence guard.
+        if !fs.exists(file) {
+            io.print("tablet: error: no such file: " + file)
+            sys.exit(1)
+        }
+        text = fs.read(file)
+    }
+    if format == "" {
+        if use_stdin || !have_file {
+            format = "csv"
+        } else {
+            format = detect_format(file)
+        }
+    }
+    if format == "json" {
+        let err = json_rows_error(text)
+        if err != "" {
+            io.print("tablet: error: " + err)
+            sys.exit(1)
+        }
+    }
+    let rows = load_rows(text, format)
+    if len(rows) == 0 {
+        if use_stdin || !have_file {
+            io.print("tablet: error: empty input")
+        } else {
+            io.print("tablet: error: empty file: " + file)
+        }
+        sys.exit(1)
+    }
+    if cols_arg != "" {
+        let cols = split(cols_arg, ",")
+        let c = 0
+        while c < len(cols) {
+            if col_index(rows[0], cols[c]) < 0 {
+                io.print("tablet: error: unknown column: " + cols[c])
+                sys.exit(1)
+            }
+            c = c + 1
+        }
+        rows = select_cols(rows, cols)
+    }
+    if sort_col != "" {
+        let sidx = col_index(rows[0], sort_col)
+        if sidx < 0 {
+            io.print("tablet: error: unknown column: " + sort_col)
+            sys.exit(1)
+        }
+        rows = sort_rows(rows, sidx)
+    }
+    if max_width > 0 {
+        rows = apply_max_width(rows, max_width)
+    }
+    let lines = render_rows(rows, markdown)
+    let j = 0
+    while j < len(lines) {
+        io.print(lines[j])
+        j = j + 1
     }
     return 0
 }

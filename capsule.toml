@@ -1,7 +1,7 @@
 [capsule]
 name        = "tablet"
 version     = "0.1.0"
-description = "Print a CSV file as an aligned table: columns sized to the widest cell, joined with ` | `, separator row of `-` joined with `-|-`. No quoted-field support in v1."
+description = "Print tabular data (CSV, TSV, JSON rows) as an aligned terminal table or a markdown table: --cols, --sort, --max-width, stdin input. No quoted-field support."
 entry       = "src/tablet.crush"
 language    = "crush"
 category    = "cli"
