@@ -1,0 +1,116 @@
+import tablet { parse_csv, render_table }
+import crush_test { suite_new, suite_test, suite_covers, suite_run, assert_eq, assert_true }
+
+// Test-local helpers.
+fn assert_list_eq(actual, expected, msg) {
+    assert_eq(len(actual), len(expected), msg + " (length)")
+    let i = 0
+    while i < len(expected) {
+        assert_eq(actual[i], expected[i], msg + " (item)")
+        i = i + 1
+    }
+    return 0
+}
+
+fn assert_rows_eq(actual, expected, msg) {
+    assert_eq(len(actual), len(expected), msg + " (row count)")
+    let i = 0
+    while i < len(expected) {
+        assert_list_eq(actual[i], expected[i], msg + " (row)")
+        i = i + 1
+    }
+    return 0
+}
+
+fn simple_doc() {
+    let nl = str.chr(10)
+    return "name,age,city" + nl + "alice,30,berlin" + nl + "bob,5,oslo" + nl
+}
+
+fn ragged_doc() {
+    let nl = str.chr(10)
+    return "a,b,c" + nl + "1,2" + nl + "3,4,5,6" + nl
+}
+
+fn crlf_doc() {
+    let nl = str.chr(10)
+    let cr = str.chr(13)
+    return "a,b" + cr + nl + "1,2" + cr + nl
+}
+
+fn main() {
+    let s = suite_new("tablet.crush", "tests/test_tablet.crush")
+    suite_covers(s, "parse_csv")
+    suite_covers(s, "render_table")
+
+    suite_test(s, "parse: simple doc", || {
+        let rows = parse_csv(simple_doc())
+        assert_eq(len(rows), 3, "three rows")
+        assert_list_eq(rows[0], ["name", "age", "city"], "header cells")
+        assert_list_eq(rows[1], ["alice", "30", "berlin"], "first data row")
+        assert_list_eq(rows[2], ["bob", "5", "oslo"], "second data row")
+    })
+
+    suite_test(s, "parse: ragged rows keep their shape", || {
+        let rows = parse_csv(ragged_doc())
+        assert_eq(len(rows), 3, "three rows")
+        assert_list_eq(rows[0], ["a", "b", "c"], "header")
+        assert_list_eq(rows[1], ["1", "2"], "short row")
+        assert_list_eq(rows[2], ["3", "4", "5", "6"], "long row")
+    })
+
+    suite_test(s, "parse: CRLF line endings", || {
+        let rows = parse_csv(crlf_doc())
+        assert_eq(len(rows), 2, "two rows")
+        assert_list_eq(rows[0], ["a", "b"], "header has no CR")
+        assert_list_eq(rows[1], ["1", "2"], "data row has no CR")
+    })
+
+    suite_test(s, "parse: empty and newline-only text", || {
+        assert_rows_eq(parse_csv(""), [], "empty text has no rows")
+        assert_rows_eq(parse_csv(str.chr(10)), [], "one newline has no rows")
+        assert_rows_eq(parse_csv("a,b"), [["a", "b"]], "no trailing newline still parses")
+    })
+
+    suite_test(s, "parse: single column and empty cells", || {
+        let nl = str.chr(10)
+        let rows = parse_csv("fruit" + nl + "apple" + nl + "fig" + nl)
+        assert_eq(len(rows), 3, "three rows")
+        assert_list_eq(rows[2], ["fig"], "one cell")
+        let rows2 = parse_csv("a,b" + nl + ",2" + nl)
+        assert_list_eq(rows2[1], ["", "2"], "leading empty cell kept")
+    })
+
+    suite_test(s, "render: simple table, exact lines", || {
+        let lines = render_table(parse_csv(simple_doc()))
+        assert_list_eq(lines, ["name  | age | city  ", "------|-----|-------", "alice | 30  | berlin", "bob   | 5   | oslo  "], "simple table")
+    })
+
+    suite_test(s, "render: ragged table, missing and extra cells", || {
+        let lines = render_table(parse_csv(ragged_doc()))
+        assert_list_eq(lines, ["a | b | c |  ", "--|---|---|--", "1 | 2 |   |  ", "3 | 4 | 5 | 6"], "ragged table")
+    })
+
+    suite_test(s, "render: single column", || {
+        let nl = str.chr(10)
+        let lines = render_table(parse_csv("fruit" + nl + "apple" + nl + "fig" + nl))
+        assert_list_eq(lines, ["fruit", "-----", "apple", "fig  "], "single column")
+    })
+
+    suite_test(s, "render: header only", || {
+        let lines = render_table(parse_csv("a,b" + str.chr(10)))
+        assert_list_eq(lines, ["a | b", "--|--"], "header plus separator only")
+    })
+
+    suite_test(s, "render: empty rows render nothing", || {
+        assert_list_eq(render_table([]), [], "no rows, no lines")
+    })
+
+    suite_test(s, "render: multi-byte cells measured in characters", || {
+        let nl = str.chr(10)
+        let lines = render_table(parse_csv("x" + nl + "é" + nl))
+        assert_list_eq(lines, ["x", "-", "é"], "one-char cell is width 1, not 2")
+    })
+
+    suite_run(s, "tablet", "")
+}

@@ -1,0 +1,198 @@
+// tablet.crush — print a CSV file as an aligned table.
+//
+// Usage:
+//   tablet <file.csv>
+//   tablet --help   this message
+//
+// Format: the first row is the header, then a separator row, then the
+// data rows. Each column is sized to the widest cell in that column
+// (header included, counted in characters) and padded with spaces;
+// columns are joined with ` | `. The separator row repeats `-` to each
+// column's width, joined with `-|-`. Every column is padded, including
+// the last, so output lines may end with spaces.
+// Example (name,age,city / alice,30,berlin / bob,5,oslo):
+//   name  | age | city
+//   ------|-----|------
+//   alice | 30  | berlin
+//   bob   | 5   | oslo
+//
+// Input: CSV, simple split on commas. v1 has NO quoted-field support —
+// a comma inside a field breaks the row. Ragged rows render missing
+// cells as empty; extra cells beyond the header are kept (widening the
+// table). Empty file and missing file print `tablet: error: ...` and
+// exit 1 — loud failure, never silent.
+//
+// Capabilities needed (see `crush-run caps`):
+//   --fs: fs.exists, fs.read
+//   io.print is ambient. No network, no other grants.
+// Note: errors print to stdout (0.13.0 has no stderr print); the
+// non-zero exit is what marks a failure.
+
+import text { split, pad_right, repeat, join }
+
+// Character length of a string (str.len counts bytes; str.char_at
+// indexes by character and returns "" past the end).
+fn char_len(s) {
+    let n = 0
+    while str.char_at(s, n) != "" {
+        n = n + 1
+    }
+    return n
+}
+
+// Count of non-trailing-empty lines: the index just past the last
+// non-empty line (split keeps a trailing "" when text ends with a
+// newline).
+fn trim_to_last_nonempty(lines) {
+    let n = len(lines)
+    while n > 0 {
+        if lines[n - 1] != "" {
+            return n
+        }
+        n = n - 1
+    }
+    return 0
+}
+
+// Split CSV text into rows (each row an array of cells). Simple split on
+// commas — no quoted-field support. A trailing carriage return is
+// stripped from each line so CRLF files work.
+pub fn parse_csv(text) {
+    let lines = split(text, str.chr(10))
+    let n = trim_to_last_nonempty(lines)
+    let rows = []
+    let i = 0
+    while i < n {
+        let line = lines[i]
+        if str.ends_with(line, str.chr(13)) {
+            line = str.substring(line, 0, str.len(line) - 1)
+        }
+        rows.push(split(line, ","))
+        i = i + 1
+    }
+    return rows
+}
+
+// Column widths (character counts) over all rows.
+fn col_widths(rows) {
+    let ncols = 0
+    let r = 0
+    while r < len(rows) {
+        if len(rows[r]) > ncols {
+            ncols = len(rows[r])
+        }
+        r = r + 1
+    }
+    let widths = []
+    let c = 0
+    while c < ncols {
+        let w = 0
+        let r2 = 0
+        while r2 < len(rows) {
+            if c < len(rows[r2]) {
+                let cw = char_len(rows[r2][c])
+                if cw > w {
+                    w = cw
+                }
+            }
+            r2 = r2 + 1
+        }
+        widths.push(w)
+        c = c + 1
+    }
+    return widths
+}
+
+// Render one row: cells padded to the column widths, joined with " | ".
+// Missing cells render as empty (padded to the width).
+fn render_row(row, widths) {
+    let parts = []
+    let c = 0
+    while c < len(widths) {
+        let cell = ""
+        if c < len(row) {
+            cell = row[c]
+        }
+        parts.push(pad_right(cell, widths[c], " "))
+        c = c + 1
+    }
+    return join(parts, " | ")
+}
+
+// Render the separator row: "-" repeated to each width, joined "-|-".
+fn render_separator(widths) {
+    let parts = []
+    let c = 0
+    while c < len(widths) {
+        parts.push(repeat("-", widths[c]))
+        c = c + 1
+    }
+    return join(parts, "-|-")
+}
+
+// Render rows as table lines: header, separator, data rows.
+// An empty row list renders no lines.
+pub fn render_table(rows) {
+    if len(rows) == 0 {
+        return []
+    }
+    let widths = col_widths(rows)
+    let lines = []
+    lines.push(render_row(rows[0], widths))
+    lines.push(render_separator(widths))
+    let r = 1
+    while r < len(rows) {
+        lines.push(render_row(rows[r], widths))
+        r = r + 1
+    }
+    return lines
+}
+
+fn print_usage() {
+    io.print("usage: tablet <file.csv>")
+    io.print("  tablet data.csv   print the file as an aligned table")
+    io.print("  tablet --help     this message")
+    return 0
+}
+
+fn main() {
+    let args = sys.args()
+    if len(args) == 0 {
+        io.print("tablet: error: missing <file.csv>")
+        print_usage()
+        sys.exit(1)
+    }
+    if args[0] == "--help" {
+        print_usage()
+        sys.exit(0)
+    }
+    if str.starts_with(args[0], "-") {
+        io.print("tablet: error: unknown option: " + args[0])
+        print_usage()
+        sys.exit(1)
+    }
+    if len(args) > 1 {
+        io.print("tablet: error: too many arguments")
+        print_usage()
+        sys.exit(1)
+    }
+    let file = args[0]
+    // Note: fs.exists returns 1/0 (int), not a bool — `== false`
+    // never matches it. Use `!` for the existence guard.
+    if !fs.exists(file) {
+        io.print("tablet: error: no such file: " + file)
+        sys.exit(1)
+    }
+    let rows = parse_csv(fs.read(file))
+    if len(rows) == 0 {
+        io.print("tablet: error: empty file: " + file)
+        sys.exit(1)
+    }
+    let lines = render_table(rows)
+    let i = 0
+    while i < len(lines) {
+        io.print(lines[i])
+        i = i + 1
+    }
+    return 0
+}

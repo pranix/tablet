@@ -1,0 +1,16 @@
+[capsule]
+name        = "tablet"
+version     = "0.1.0"
+description = "Print a CSV file as an aligned table: columns sized to the widest cell, joined with ` | `, separator row of `-` joined with `-|-`. No quoted-field support in v1."
+entry       = "src/tablet.crush"
+language    = "crush"
+category    = "cli"
+
+[capabilities]
+required = ["fs.exists", "fs.read"]
+optional = []
+
+[[dependencies]]
+name = "text"
+git  = "https://github.com/pranix/text-crush"
+tag  = "v0.1.0"
