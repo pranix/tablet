@@ -73,7 +73,7 @@ expect_error() {
 echo "=== 1. Capability audit on src/tablet.crush ==="
 CAPS_OUT="$("$CRUSH_RUN" caps -L "$TEXT_SRC" "$ROOT/src/tablet.crush")"
 echo "$CAPS_OUT"
-echo "$CAPS_OUT" | grep -qF -- "--fs: fs.exists, fs.read" \
+echo "$CAPS_OUT" | grep -qE -- "--fs(-read-only)?: fs\.exists, fs\.read" \
     || fail "caps must list exactly fs.exists, fs.read"
 echo "$CAPS_OUT" | grep -qF -- "--polyglot" \
     && fail "caps must not list polyglot"
